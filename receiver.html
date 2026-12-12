@@ -31,6 +31,14 @@
   media handling and sender controls (play/pause/stop) keep working.
   The display code never throws on a missing field and never blocks
   audio: a failed image load just leaves the dark background.
+
+  Player element (learned live Dec 12, 2026): CAF needs a media
+  element to play through. Without one the receiver launches and
+  shows the picture, but playback never starts and the sender sees
+  no PLAYING state — 40 seconds of picture, no sound. So the page
+  carries a hidden <audio> element and binds the SDK to it via
+  CastReceiverOptions.mediaElement, instead of using the built-in
+  <cast-media-player> UI (which would cover our picture).
 -->
 <html lang="en">
 <head>
@@ -78,6 +86,8 @@
 </head>
 <body>
 <div id="title"></div>
+<!-- Hidden audio element the Cast SDK plays through (see header). -->
+<audio id="cast-audio-engine" style="display:none"></audio>
 
 <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
 <script>
@@ -165,7 +175,9 @@
       }
     );
 
-    context.start();
+    var options = new cast.framework.CastReceiverOptions();
+    options.mediaElement = document.getElementById('cast-audio-engine');
+    context.start(options);
   } catch (e) {
     // If the Cast SDK itself failed to load, there is nothing to
     // receive — fail silently rather than throwing on the page.
