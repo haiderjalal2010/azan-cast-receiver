@@ -39,6 +39,15 @@
   carries a hidden <audio> element and binds the SDK to it via
   CastReceiverOptions.mediaElement, instead of using the built-in
   <cast-media-player> UI (which would cover our picture).
+
+  Touch overlay (learned live Dec 12, 2026): on touch displays the
+  framework injects a <touch-controls> layer over the receiver when
+  media starts — app name, title, side thumbnail, progress bar —
+  hiding only after ~15-20s or at track end, so short reminders
+  were covered start to finish. The CSS below keeps that layer
+  hidden so the full-screen picture shows immediately. Trade-off
+  accepted by Haider: tap-to-pause on the display no longer works;
+  voice pause/stop and Google Home still do.
 -->
 <html lang="en">
 <head>
@@ -81,6 +90,11 @@
                                         rgba(0, 0, 0, 0.25) 60%,
                                         rgba(0, 0, 0, 0) 100%);
     display: none; /* shown only when there is a title to show */
+  }
+  /* Keep the framework's injected touch-controls overlay hidden so
+     the full-screen picture shows immediately (see header). */
+  touch-controls {
+    display: none !important;
   }
 </style>
 </head>
