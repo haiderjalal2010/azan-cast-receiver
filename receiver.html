@@ -1,21 +1,43 @@
 <!DOCTYPE html>
 <!--
-  Azan Hub 1.2.43 — custom Google Cast receiver.
+  Azan Hub 1.2.45 — custom Google Cast receiver.
 
   What it is: a dependency-free receiver page (apart from the Google
   Cast SDK) that a Chromecast loads instead of the Default Media
   Receiver, so the display shows a full-screen picture with a name
   in the bottom-left corner while the azan / reminder audio plays —
   like Google Photos, instead of the small thumbnail + truncated
-  title the Default Media Receiver shows.
+  title the Default Media Receiver shows. Since 1.2.45 it can also
+  show an ambient video slideshow (mosque / Makkah / Madinah loops)
+  over the still picture.
 
   CustomData contract (sent by the Azan Hub sender in the LOAD
   request, media.customData):
       { "imageUrl": "<http://hub-lan-ip:port/images/...jpg>",
-        "title":    "<mosque name or person's name, e.g. 'Masjid al-Haram, Makkah' | 'Amin'>" }
-  The image and audio URLs are local-network HTTP URLs served by the
-  hub laptop's AudioServer; the Chromecast is on the same LAN, so it
-  can fetch them even though this page itself loads over public HTTPS.
+        "title":    "<name, e.g. 'Masjid al-Haram, Makkah' | 'Amin' | 'Maghrib'>",
+        "videoUrls": ["<http://hub-lan-ip:port/videos/maghrib/...mp4>", ...],
+        "slideshowSeconds": 25 }
+  imageUrl and title are as in 1.2.43. videoUrls (1.2.45, optional)
+  is the slideshow pool for this track and slideshowSeconds
+  (optional, default 25) is how long each clip shows before the
+  crossfade to the next. The image, video and audio URLs are
+  local-network HTTP URLs served by the hub laptop's AudioServer;
+  the Chromecast is on the same LAN, so it can fetch them even
+  though this page itself loads over public HTTPS.
+
+  Slideshow (1.2.45): two stacked muted <video> layers crossfade
+  through videoUrls in order, looping the pool; each clip also
+  loops on its own if it is shorter than the interval. The still
+  image stays as the background/poster until the first clip is
+  actually playing, and returns as the fallback whenever video
+  fails: a clip that errors, or that has not started playing
+  within ~8 seconds of being asked (stalled load), is skipped;
+  if every clip fails the slideshow stops and the still image
+  (or dark background) remains. A LOAD with no videoUrls stops
+  any running slideshow and behaves exactly as in 1.2.43/1.2.44.
+  Video is display-only: it is muted, it never blocks or delays
+  the audio LOAD, and every video code path is wrapped so a
+  failure leaves image + audio working.
 
   Fallback: if customData is absent, the receiver reads the standard
   media metadata instead — media.metadata.images[0].url for the
@@ -64,19 +86,39 @@
     background: #000; /* plain dark background if no image */
   }
   /* Full-screen picture. The <img> is only a preloader; the visible
-     picture is the body background so it always covers the screen. */
+     picture is the body background so it always covers the screen.
+     It is also the slideshow poster/fallback (1.2.45): the video
+     layers sit over it and fade away on any video failure. */
   body {
     background-color: #000;
     background-size: cover;
     background-position: center;
     background-repeat: no-repeat;
   }
-  /* Bottom-left title, readable over any image. */
+  /* Slideshow layers (1.2.45): two stacked full-screen muted
+     videos; the visible one fades in over the other (and over
+     the still-image background) for the crossfade. */
+  .video-layer {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0;
+    transition: opacity 1.5s ease;
+    pointer-events: none;
+  }
+  .video-layer.visible {
+    opacity: 1;
+  }
+  /* Bottom-left title, readable over any image or video. */
   #title {
     position: fixed;
     left: 0;
     bottom: 0;
     width: 100%;
+    z-index: 2; /* above the slideshow layers */
     padding: 72px 48px 40px; /* room for the gradient below */
     box-sizing: border-box;
     color: #fff;
@@ -99,6 +141,8 @@
 </style>
 </head>
 <body>
+<video id="video-a" class="video-layer" muted loop playsinline autoplay preload="auto"></video>
+<video id="video-b" class="video-layer" muted loop playsinline autoplay preload="auto"></video>
 <div id="title"></div>
 <!-- Hidden audio element the Cast SDK plays through (see header). -->
 <audio id="cast-audio-engine" style="display:none"></audio>
@@ -137,28 +181,238 @@
     } catch (e) { /* never break audio over the display */ }
   }
 
-  function applyDisplayData(imageUrl, title) {
+  // ---- Video slideshow (1.2.45) ----------------------------------
+  // Display-only and fully guarded: every entry point is wrapped
+  // in try/catch, the videos are muted, and nothing here touches
+  // the audio LOAD. Any failure leaves the still image (the body
+  // background) showing, exactly as before 1.2.45.
+  var VIDEO_STALL_MS = 8000; // clip not playing by then = stalled
+  var videoEls = [document.getElementById('video-a'),
+                  document.getElementById('video-b')];
+  var slideshow = {
+    generation: 0,   // bumped on every start/stop; stale timers die
+    urls: [],
+    seconds: 25,
+    index: -1,       // clip currently showing / loading
+    active: -1,      // which of videoEls is the visible layer
+    failed: {},      // url -> true, clips that errored or stalled
+    advanceTimer: null,
+    stallTimer: null
+  };
+
+  function clearSlideshowTimers() {
+    try {
+      if (slideshow.advanceTimer) { clearTimeout(slideshow.advanceTimer); }
+      if (slideshow.stallTimer) { clearTimeout(slideshow.stallTimer); }
+    } catch (e) {}
+    slideshow.advanceTimer = null;
+    slideshow.stallTimer = null;
+  }
+
+  function hideVideoLayer(el) {
+    try {
+      el.classList.remove('visible');
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    } catch (e) { /* display only */ }
+  }
+
+  function stopSlideshow() {
+    try {
+      slideshow.generation += 1;
+      slideshow.urls = [];
+      slideshow.index = -1;
+      slideshow.active = -1;
+      slideshow.failed = {};
+      clearSlideshowTimers();
+      // Both layers fade out; the still image background (or the
+      // dark background) is what remains.
+      hideVideoLayer(videoEls[0]);
+      hideVideoLayer(videoEls[1]);
+    } catch (e) { /* never break audio over the display */ }
+  }
+
+  function nextPlayableIndex(from) {
+    // Next clip after `from` that has not failed, wrapping the
+    // pool; -1 when every clip has failed.
+    var n = slideshow.urls.length;
+    for (var step = 1; step <= n; step += 1) {
+      var i = (from + step) % n;
+      if (!slideshow.failed[slideshow.urls[i]]) { return i; }
+    }
+    return -1;
+  }
+
+  function failClip(generation, index, el) {
+    // A clip errored or stalled: skip it. If it was the visible
+    // layer, fade it out so the still image returns; then try
+    // the next playable clip, or stop (image fallback) when the
+    // whole pool has failed.
+    try {
+      if (generation !== slideshow.generation) { return; }
+      slideshow.failed[slideshow.urls[index]] = true;
+      if (slideshow.stallTimer) { clearTimeout(slideshow.stallTimer); }
+      slideshow.stallTimer = null;
+      hideVideoLayer(el);
+      if (videoEls[slideshow.active] === el) { slideshow.active = -1; }
+      var next = nextPlayableIndex(index);
+      if (next === -1) {
+        stopSlideshow();
+        return;
+      }
+      showClip(generation, next);
+    } catch (e) {
+      try { stopSlideshow(); } catch (e2) {}
+    }
+  }
+
+  function showClip(generation, index) {
+    // Load clip `index` on the hidden layer; crossfade to it
+    // only once it is actually playing, so the still image (or
+    // the previous clip) covers the load. A clip that errors or
+    // has not started within VIDEO_STALL_MS is skipped.
+    try {
+      if (generation !== slideshow.generation) { return; }
+      slideshow.index = index;
+      var layer = (slideshow.active === 0) ? 1 : 0;
+      var el = videoEls[layer];
+      var url = slideshow.urls[index];
+      var settled = false; // playing, or failed — first one wins
+
+      el.muted = true;
+      el.loop = true;
+      el.setAttribute('playsinline', '');
+      el.onplaying = function () {
+        try {
+          if (settled || generation !== slideshow.generation) { return; }
+          settled = true;
+          if (slideshow.stallTimer) { clearTimeout(slideshow.stallTimer); }
+          slideshow.stallTimer = null;
+          // Crossfade: fade this layer in, fade the old one out
+          // and release it once the fade has had time to run.
+          var old = (slideshow.active >= 0) ? videoEls[slideshow.active] : null;
+          el.classList.add('visible');
+          slideshow.active = layer;
+          if (old && old !== el) {
+            old.classList.remove('visible');
+            setTimeout(function () {
+              try {
+                if (generation === slideshow.generation &&
+                    videoEls[slideshow.active] !== old) {
+                  old.pause();
+                  old.removeAttribute('src');
+                  old.load();
+                }
+              } catch (e) {}
+            }, 1600);
+          }
+          // Advance after the interval (a single-clip pool just
+          // loops in place via the loop attribute).
+          if (slideshow.urls.length > 1) {
+            slideshow.advanceTimer = setTimeout(function () {
+              try {
+                if (generation !== slideshow.generation) { return; }
+                var next = nextPlayableIndex(index);
+                if (next === -1) { stopSlideshow(); return; }
+                showClip(generation, next);
+              } catch (e) {}
+            }, slideshow.seconds * 1000);
+          }
+        } catch (e) { /* display only */ }
+      };
+      el.onerror = function () {
+        if (settled) { return; }
+        settled = true;
+        failClip(generation, index, el);
+      };
+      // Stalled load: not playing within the window = skip it.
+      // (A clip that stalls mid-play keeps its last frame; the
+      // advance timer still moves the slideshow on.)
+      slideshow.stallTimer = setTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        failClip(generation, index, el);
+      }, VIDEO_STALL_MS);
+      el.src = url;
+      el.load();
+      var promise = el.play();
+      if (promise && promise.catch) {
+        promise.catch(function () {
+          if (settled) { return; }
+          settled = true;
+          failClip(generation, index, el);
+        });
+      }
+    } catch (e) {
+      try { stopSlideshow(); } catch (e2) {}
+    }
+  }
+
+  function startSlideshow(urls, seconds) {
+    try {
+      stopSlideshow(); // clears any previous pool, bumps generation
+      if (!urls || !urls.length) { return; }
+      slideshow.urls = urls.slice();
+      slideshow.seconds = (typeof seconds === 'number' && seconds > 0)
+        ? seconds : 25;
+      slideshow.failed = {};
+      showClip(slideshow.generation, 0);
+    } catch (e) {
+      try { stopSlideshow(); } catch (e2) {}
+    }
+  }
+
+  function applyDisplayData(imageUrl, title, videoUrls, slideshowSeconds) {
     showImage(imageUrl);
     showTitle(title);
+    // No videoUrls = exact 1.2.43/1.2.44 behaviour (and any
+    // slideshow from a previous track stops).
+    if (videoUrls && videoUrls.length) {
+      startSlideshow(videoUrls, slideshowSeconds);
+    } else {
+      stopSlideshow();
+    }
   }
 
   function displayDataFromLoad(loadRequestData) {
-    // Returns { imageUrl, title } or nulls — never throws.
+    // Returns { imageUrl, title, videoUrls, slideshowSeconds }
+    // or nulls — never throws.
     var imageUrl = null;
     var title = null;
+    var videoUrls = null;
+    var slideshowSeconds = null;
     try {
-      if (!loadRequestData || !loadRequestData.media) { return { imageUrl: null, title: null }; }
+      if (!loadRequestData || !loadRequestData.media) {
+        return { imageUrl: null, title: null,
+                 videoUrls: null, slideshowSeconds: null };
+      }
       var media = loadRequestData.media;
 
-      // 1) Preferred: customData contract { imageUrl, title }.
+      // 1) Preferred: customData contract { imageUrl, title,
+      //    videoUrls, slideshowSeconds }.
       var custom = media.customData;
       if (custom) {
         if (custom.imageUrl) { imageUrl = custom.imageUrl; }
         if (custom.title) { title = custom.title; }
+        if (custom.videoUrls && custom.videoUrls.length) {
+          videoUrls = [];
+          for (var i = 0; i < custom.videoUrls.length; i += 1) {
+            if (custom.videoUrls[i]) {
+              videoUrls.push(String(custom.videoUrls[i]));
+            }
+          }
+          if (!videoUrls.length) { videoUrls = null; }
+        }
+        if (typeof custom.slideshowSeconds === 'number' &&
+            custom.slideshowSeconds > 0) {
+          slideshowSeconds = custom.slideshowSeconds;
+        }
       }
 
       // 2) Fallback: standard media metadata (what pychromecast
-      //    play_media(title=..., thumb=...) sends today).
+      //    play_media(title=..., thumb=...) sends today). It
+      //    carries no slideshow — image + title only.
       var metadata = media.metadata;
       if (metadata) {
         if (!imageUrl && metadata.images && metadata.images.length > 0 &&
@@ -168,7 +422,8 @@
         if (!title && metadata.title) { title = metadata.title; }
       }
     } catch (e) { /* fall through with whatever was found */ }
-    return { imageUrl: imageUrl, title: title };
+    return { imageUrl: imageUrl, title: title,
+             videoUrls: videoUrls, slideshowSeconds: slideshowSeconds };
   }
 
   try {
@@ -183,7 +438,8 @@
       function (loadRequestData) {
         try {
           var data = displayDataFromLoad(loadRequestData);
-          applyDisplayData(data.imageUrl, data.title);
+          applyDisplayData(data.imageUrl, data.title,
+                           data.videoUrls, data.slideshowSeconds);
         } catch (e) { /* display failure must never block audio */ }
         return loadRequestData;
       }
