@@ -16,7 +16,14 @@
       { "imageUrl": "<http://hub-lan-ip:port/images/...jpg>",
         "title":    "<name, e.g. 'Masjid al-Haram, Makkah' | 'Amin' | 'Maghrib'>",
         "videoUrls": ["<http://hub-lan-ip:port/videos/maghrib/...mp4>", ...],
-        "slideshowSeconds": 25 }
+        "slideshowSeconds": 25,
+        "muted": true }
+  muted (1.2.48 rebuild, Dec 13, 2026, optional): sent ONLY for
+  TV visual-mirror tracks. The Sony TV ignores Cast set_volume
+  and played the Asr azan at full TV volume, so the receiver
+  mutes its own audio element (muted + volume 0) when the flag
+  is present, and explicitly unmutes otherwise — displays and
+  Minis never send it and stay audible.
   imageUrl and title are as in 1.2.43. videoUrls (1.2.45, optional)
   is the slideshow pool for this track and slideshowSeconds
   (optional, default 25) is how long each clip shows before the
@@ -153,6 +160,27 @@
   'use strict';
 
   var titleEl = document.getElementById('title');
+  var audioEl = document.getElementById('cast-audio-engine');
+  var lastMuted = false;
+
+  function applyAudioMute(muted) {
+    // Receiver-side mute for TV visual-mirror tracks (see
+    // header). Re-applied on 'playing' in case the framework
+    // resets element volume when the LOAD starts.
+    try {
+      lastMuted = !!muted;
+      if (!audioEl) { return; }
+      audioEl.muted = lastMuted;
+      audioEl.volume = lastMuted ? 0 : 1;
+    } catch (e) { /* never break playback over mute state */ }
+  }
+  try {
+    if (audioEl) {
+      audioEl.addEventListener('playing', function () {
+        applyAudioMute(lastMuted);
+      });
+    }
+  } catch (e) {}
 
   function showTitle(text) {
     try {
@@ -363,7 +391,8 @@
     }
   }
 
-  function applyDisplayData(imageUrl, title, videoUrls, slideshowSeconds) {
+  function applyDisplayData(imageUrl, title, videoUrls, slideshowSeconds, muted) {
+    applyAudioMute(muted);
     showImage(imageUrl);
     showTitle(title);
     // No videoUrls = exact 1.2.43/1.2.44 behaviour (and any
@@ -382,10 +411,12 @@
     var title = null;
     var videoUrls = null;
     var slideshowSeconds = null;
+    var muted = false;
     try {
       if (!loadRequestData || !loadRequestData.media) {
         return { imageUrl: null, title: null,
-                 videoUrls: null, slideshowSeconds: null };
+                 videoUrls: null, slideshowSeconds: null,
+                 muted: false };
       }
       var media = loadRequestData.media;
 
@@ -408,6 +439,7 @@
             custom.slideshowSeconds > 0) {
           slideshowSeconds = custom.slideshowSeconds;
         }
+        if (custom.muted === true) { muted = true; }
       }
 
       // 2) Fallback: standard media metadata (what pychromecast
@@ -423,7 +455,8 @@
       }
     } catch (e) { /* fall through with whatever was found */ }
     return { imageUrl: imageUrl, title: title,
-             videoUrls: videoUrls, slideshowSeconds: slideshowSeconds };
+             videoUrls: videoUrls, slideshowSeconds: slideshowSeconds,
+             muted: muted };
   }
 
   try {
@@ -439,7 +472,8 @@
         try {
           var data = displayDataFromLoad(loadRequestData);
           applyDisplayData(data.imageUrl, data.title,
-                           data.videoUrls, data.slideshowSeconds);
+                           data.videoUrls, data.slideshowSeconds,
+                           data.muted);
         } catch (e) { /* display failure must never block audio */ }
         return loadRequestData;
       }
