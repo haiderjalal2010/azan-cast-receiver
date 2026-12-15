@@ -37,6 +37,14 @@
   loops on its own if it is shorter than the interval. The still
   image stays as the background/poster until the first clip is
   actually playing, and returns as the fallback whenever video
+  People-photo hold (Dec 14, 2026, Haider approved): when the
+  poster is a person photo (imageUrl under /images/people/ —
+  Amin / Isa anchor azan, Amin pre-announcement, Sophie
+  reminder; title match as backup), the first clip loads and
+  plays hidden but does not fade in until 15 seconds after the
+  LOAD, so the anchor photo is seen before the mosque clips
+  take over. Mosque posters fade in as soon as a clip plays,
+  unchanged. The bottom-left name title stays throughout.
   fails: a clip that errors, or that has not started playing
   within ~8 seconds of being asked (stalled load), is skipped;
   if every clip fails the slideshow stops and the still image
@@ -215,6 +223,23 @@
   // the audio LOAD. Any failure leaves the still image (the body
   // background) showing, exactly as before 1.2.45.
   var VIDEO_STALL_MS = 8000; // clip not playing by then = stalled
+  var PEOPLE_PHOTO_HOLD_MS = 15000; // anchor photo before clips
+  var PEOPLE_TITLES = { amin: true, isa: true, sophie: true };
+
+  function isPeoplePhoto(imageUrl, title) {
+    // Person poster = people/ image path (azan tracks carry the
+    // prayer name as title, so the path is the reliable signal)
+    // or a bare person name as title (reminders/pre-announcement).
+    try {
+      if (imageUrl && String(imageUrl).indexOf('/images/people/') !== -1) {
+        return true;
+      }
+      if (title && PEOPLE_TITLES[String(title).trim().toLowerCase()]) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
   var videoEls = [document.getElementById('video-a'),
                   document.getElementById('video-b')];
   var slideshow = {
@@ -225,16 +250,20 @@
     active: -1,      // which of videoEls is the visible layer
     failed: {},      // url -> true, clips that errored or stalled
     advanceTimer: null,
-    stallTimer: null
+    stallTimer: null,
+    holdTimer: null, // people-photo hold before first fade-in
+    holdUntil: 0     // timestamp the first clip may fade in
   };
 
   function clearSlideshowTimers() {
     try {
       if (slideshow.advanceTimer) { clearTimeout(slideshow.advanceTimer); }
       if (slideshow.stallTimer) { clearTimeout(slideshow.stallTimer); }
+      if (slideshow.holdTimer) { clearTimeout(slideshow.holdTimer); }
     } catch (e) {}
     slideshow.advanceTimer = null;
     slideshow.stallTimer = null;
+    slideshow.holdTimer = null;
   }
 
   function hideVideoLayer(el) {
@@ -253,6 +282,7 @@
       slideshow.index = -1;
       slideshow.active = -1;
       slideshow.failed = {};
+      slideshow.holdUntil = 0;
       clearSlideshowTimers();
       // Both layers fade out; the still image background (or the
       // dark background) is what remains.
@@ -317,35 +347,51 @@
           settled = true;
           if (slideshow.stallTimer) { clearTimeout(slideshow.stallTimer); }
           slideshow.stallTimer = null;
-          // Crossfade: fade this layer in, fade the old one out
-          // and release it once the fade has had time to run.
-          var old = (slideshow.active >= 0) ? videoEls[slideshow.active] : null;
-          el.classList.add('visible');
-          slideshow.active = layer;
-          if (old && old !== el) {
-            old.classList.remove('visible');
-            setTimeout(function () {
-              try {
-                if (generation === slideshow.generation &&
-                    videoEls[slideshow.active] !== old) {
-                  old.pause();
-                  old.removeAttribute('src');
-                  old.load();
-                }
-              } catch (e) {}
-            }, 1600);
-          }
-          // Advance after the interval (a single-clip pool just
-          // loops in place via the loop attribute).
-          if (slideshow.urls.length > 1) {
-            slideshow.advanceTimer = setTimeout(function () {
-              try {
-                if (generation !== slideshow.generation) { return; }
-                var next = nextPlayableIndex(index);
-                if (next === -1) { stopSlideshow(); return; }
-                showClip(generation, next);
-              } catch (e) {}
-            }, slideshow.seconds * 1000);
+          var reveal = function () {
+            try {
+              if (generation !== slideshow.generation) { return; }
+              slideshow.holdTimer = null;
+              // Crossfade: fade this layer in, fade the old one
+              // out and release it once the fade has run.
+              var old = (slideshow.active >= 0)
+                ? videoEls[slideshow.active] : null;
+              el.classList.add('visible');
+              slideshow.active = layer;
+              if (old && old !== el) {
+                old.classList.remove('visible');
+                setTimeout(function () {
+                  try {
+                    if (generation === slideshow.generation &&
+                        videoEls[slideshow.active] !== old) {
+                      old.pause();
+                      old.removeAttribute('src');
+                      old.load();
+                    }
+                  } catch (e) {}
+                }, 1600);
+              }
+              // Advance after the interval (a single-clip pool
+              // just loops in place via the loop attribute).
+              if (slideshow.urls.length > 1) {
+                slideshow.advanceTimer = setTimeout(function () {
+                  try {
+                    if (generation !== slideshow.generation) { return; }
+                    var next = nextPlayableIndex(index);
+                    if (next === -1) { stopSlideshow(); return; }
+                    showClip(generation, next);
+                  } catch (e) {}
+                }, slideshow.seconds * 1000);
+              }
+            } catch (e) { /* display only */ }
+          };
+          // People-photo hold: clip is playing hidden; only fade
+          // in once the hold expires. Later clips (active >= 0)
+          // and mosque posters reveal immediately.
+          var holdRemaining = slideshow.holdUntil - Date.now();
+          if (slideshow.active < 0 && holdRemaining > 0) {
+            slideshow.holdTimer = setTimeout(reveal, holdRemaining);
+          } else {
+            reveal();
           }
         } catch (e) { /* display only */ }
       };
@@ -377,7 +423,7 @@
     }
   }
 
-  function startSlideshow(urls, seconds) {
+  function startSlideshow(urls, seconds, holdMs) {
     try {
       stopSlideshow(); // clears any previous pool, bumps generation
       if (!urls || !urls.length) { return; }
@@ -385,6 +431,8 @@
       slideshow.seconds = (typeof seconds === 'number' && seconds > 0)
         ? seconds : 25;
       slideshow.failed = {};
+      slideshow.holdUntil = (typeof holdMs === 'number' && holdMs > 0)
+        ? Date.now() + holdMs : 0;
       showClip(slideshow.generation, 0);
     } catch (e) {
       try { stopSlideshow(); } catch (e2) {}
@@ -398,7 +446,9 @@
     // No videoUrls = exact 1.2.43/1.2.44 behaviour (and any
     // slideshow from a previous track stops).
     if (videoUrls && videoUrls.length) {
-      startSlideshow(videoUrls, slideshowSeconds);
+      startSlideshow(videoUrls, slideshowSeconds,
+                     isPeoplePhoto(imageUrl, title)
+                       ? PEOPLE_PHOTO_HOLD_MS : 0);
     } else {
       stopSlideshow();
     }
