@@ -45,6 +45,13 @@
   LOAD, so the anchor photo is seen before the mosque clips
   take over. Mosque posters fade in as soon as a clip plays,
   unchanged. The bottom-left name title stays throughout.
+  People-photo fit (Dec 14, 2026, Haider approved): the three
+  person photos are portrait shots, and cover-cropping them to
+  a landscape display cut faces off. Person posters therefore
+  show whole (background-size: contain) centred over a blurred,
+  darkened cover copy of the same photo, so the sides are
+  filled tastefully instead of black bars. Mosque posters and
+  slideshow clips stay full-screen cover, unchanged.
   fails: a clip that errors, or that has not started playing
   within ~8 seconds of being asked (stalled load), is skipped;
   if every clip fails the slideshow stops and the still image
@@ -100,15 +107,36 @@
     overflow: hidden;
     background: #000; /* plain dark background if no image */
   }
-  /* Full-screen picture. The <img> is only a preloader; the visible
-     picture is the body background so it always covers the screen.
-     It is also the slideshow poster/fallback (1.2.45): the video
-     layers sit over it and fade away on any video failure. */
-  body {
-    background-color: #000;
-    background-size: cover;
+  /* Full-screen picture layers. The <img> is only a preloader;
+     the visible picture is #poster so it always covers the
+     screen. It is also the slideshow poster/fallback (1.2.45):
+     the video layers sit over it and fade away on any video
+     failure. Person posters (portrait Amin/Isa/Sophie photos)
+     switch #poster to contain so the whole photo — faces
+     included — fits, over #poster-backdrop: the same photo
+     cover-cropped, blurred and darkened, filling the sides. */
+  #poster-backdrop, #poster {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
     background-position: center;
     background-repeat: no-repeat;
+    display: none; /* shown once an image has loaded */
+    pointer-events: none;
+  }
+  #poster-backdrop {
+    background-size: cover;
+    /* Scale past the edges so the blur has no hard border. */
+    transform: scale(1.15);
+    filter: blur(40px) brightness(0.55) saturate(1.1);
+  }
+  #poster {
+    background-size: cover; /* mosque posters: full-screen */
+  }
+  #poster.contain {
+    background-size: contain; /* person posters: whole photo */
   }
   /* Slideshow layers (1.2.45): two stacked full-screen muted
      videos; the visible one fades in over the other (and over
@@ -119,6 +147,7 @@
     top: 0;
     width: 100%;
     height: 100%;
+    z-index: 1; /* over the poster layers, under the title */
     object-fit: cover;
     opacity: 0;
     transition: opacity 1.5s ease;
@@ -156,6 +185,8 @@
 </style>
 </head>
 <body>
+<div id="poster-backdrop"></div>
+<div id="poster"></div>
 <video id="video-a" class="video-layer" muted loop playsinline autoplay preload="auto"></video>
 <video id="video-b" class="video-layer" muted loop playsinline autoplay preload="auto"></video>
 <div id="title"></div>
@@ -202,15 +233,45 @@
     } catch (e) { /* never break audio over the display */ }
   }
 
-  function showImage(url) {
+  var posterEl = document.getElementById('poster');
+  var posterBackdropEl = document.getElementById('poster-backdrop');
+  var posterGeneration = 0; // stale preloads never swap in
+
+  function showImage(url, peoplePhoto) {
     try {
-      if (!url) { return; }
-      // Preload first: only swap the background once the image has
+      posterGeneration += 1;
+      var generation = posterGeneration;
+      if (!url) {
+        // No picture this track: clear any previous poster so a
+        // stale photo never lingers behind the audio.
+        posterEl.style.display = 'none';
+        posterEl.style.backgroundImage = '';
+        posterBackdropEl.style.display = 'none';
+        posterBackdropEl.style.backgroundImage = '';
+        return;
+      }
+      // Preload first: only swap the poster once the image has
       // actually loaded, so a bad URL never leaves a broken frame
       // and the dark background stays instead.
       var img = new Image();
       img.onload = function () {
-        try { document.body.style.backgroundImage = 'url("' + url + '")'; } catch (e) {}
+        try {
+          if (generation !== posterGeneration) { return; }
+          var cssUrl = 'url("' + url + '")';
+          posterEl.style.backgroundImage = cssUrl;
+          // Person posters fit whole (contain) over the blurred
+          // backdrop; mosque posters cover full-screen alone.
+          if (peoplePhoto) {
+            posterEl.classList.add('contain');
+            posterBackdropEl.style.backgroundImage = cssUrl;
+            posterBackdropEl.style.display = 'block';
+          } else {
+            posterEl.classList.remove('contain');
+            posterBackdropEl.style.display = 'none';
+            posterBackdropEl.style.backgroundImage = '';
+          }
+          posterEl.style.display = 'block';
+        } catch (e) {}
       };
       img.onerror = function () { /* keep dark background, audio unaffected */ };
       img.src = url;
@@ -441,14 +502,14 @@
 
   function applyDisplayData(imageUrl, title, videoUrls, slideshowSeconds, muted) {
     applyAudioMute(muted);
-    showImage(imageUrl);
+    var peoplePhoto = isPeoplePhoto(imageUrl, title);
+    showImage(imageUrl, peoplePhoto);
     showTitle(title);
     // No videoUrls = exact 1.2.43/1.2.44 behaviour (and any
     // slideshow from a previous track stops).
     if (videoUrls && videoUrls.length) {
       startSlideshow(videoUrls, slideshowSeconds,
-                     isPeoplePhoto(imageUrl, title)
-                       ? PEOPLE_PHOTO_HOLD_MS : 0);
+                     peoplePhoto ? PEOPLE_PHOTO_HOLD_MS : 0);
     } else {
       stopSlideshow();
     }
